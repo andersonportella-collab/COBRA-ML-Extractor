@@ -57,17 +57,52 @@ def calcular_score_cobra(X, tipos_criterios, W_subjetivo, hyperparam):
     Score = D_negativo / (D_positivo + D_negativo + 1e-9)
     return Score
 
-def otimizar_parametros_offline(X, tipos_criterios, W_subjetivo, ranking_especialista):
+def otimizar_parametros_offline(X, tipos_criterios, W_subjetivo, ranking_especialista,
+                                seeds_reforco=(0, 1, 2, 7, 13, 21, 101, 202),
+                                maxiter=500, popsize=35):
+    """
+    Otimizacao offline REFORCADA (multi-start).
+
+    O tau de Kendall e uma funcao em degraus dos hiperparametros (lambda, mu, sigma).
+    Por isso o differential_evolution com um unico seed pode ficar preso em otimos
+    locais. Ex.: caso Egito dava tau=0.485 com seed=42, contra tau=0.697 numa busca
+    mais forte, sem violar nenhuma restricao (sigma continua com piso 0.15).
+
+    Estrategia (nunca pior que o original, deterministica):
+      1. Reproduz o baseline original (seed=42, configuracao padrao);
+      2. Roda multiplos seeds com busca mais intensa;
+      3. Substitui o baseline SOMENTE quando encontra um tau ESTRITAMENTE maior.
+
+    Consequencia: casos ja bem resolvidos pelo seed=42 mantem exatamente o mesmo
+    rotulo (lambda, mu, sigma) validado antes; apenas casos presos em otimo local
+    sao corrigidos.
+    """
+    bounds = [(0.0, 1.0), (0.0, 1.0), (0.15, 2.0)]
+    EPS = 1e-6
+
     def funcao_objetivo(hyperparam):
         scores = calcular_score_cobra(X, tipos_criterios, W_subjetivo, hyperparam)
-        ranking_cobra = np.argsort(np.argsort(-scores)) + 1 
+        ranking_cobra = np.argsort(np.argsort(-scores)) + 1
         tau, _ = kendalltau(ranking_cobra, ranking_especialista)
-        if np.isnan(tau): return 1.0
-        return -tau 
+        if np.isnan(tau):
+            return 1.0
+        return -tau
 
-    bounds = [(0.0, 1.0), (0.0, 1.0), (0.15, 2.0)]
-    resultado = differential_evolution(funcao_objetivo, bounds, seed=42)
-    return resultado.x, -resultado.fun
+    # 1. Baseline: comportamento original (seed=42, padrao)
+    base = differential_evolution(funcao_objetivo, bounds, seed=42)
+    melhor_x, melhor_tau = base.x, -base.fun
+
+    # 2-3. Reforco multi-start: so troca se estritamente melhor
+    for sd in seeds_reforco:
+        res = differential_evolution(
+            funcao_objetivo, bounds, seed=sd,
+            maxiter=maxiter, popsize=popsize, tol=1e-10,
+            mutation=(0.3, 1.7), recombination=0.9, polish=True
+        )
+        if -res.fun > melhor_tau + EPS:
+            melhor_tau, melhor_x = -res.fun, res.x
+
+    return melhor_x, melhor_tau
 
 # =====================================================================
 # INTERFACE STREAMLIT
@@ -109,7 +144,7 @@ edited_ranking = st.data_editor(df_ranking, use_container_width=True, hide_index
 
 # Processamento
 if st.button("Executar Otimização COBRA-ML", type="primary"):
-    with st.spinner("Otimizando parâmetros..."):
+    with st.spinner("Otimizando parâmetros (busca reforçada multi-start)..."):
         # Extração
         X_raw = edited_matriz.drop(columns=["Alternativa"]).values.astype(float)
         tipos = edited_criterios["Direção"].tolist()
@@ -122,6 +157,8 @@ if st.button("Executar Otimização COBRA-ML", type="primary"):
             theta_opt, tau_max = otimizar_parametros_offline(X_raw, tipos, w_sub, ranking_ref)
             
             st.success("Otimização concluída com sucesso!")
+            st.caption("Otimização reforçada: baseline seed=42 mais multi-start; "
+                       "o rótulo só é substituído quando um τ estritamente maior é encontrado.")
             
             res_col1, res_col2, res_col3, res_col4 = st.columns(4)
             res_col1.metric("λ (Lambda)", f"{theta_opt[0]:.4f}")
